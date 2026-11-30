@@ -1,3 +1,4 @@
+
 import os
 import subprocess
 import tempfile
@@ -44,7 +45,8 @@ def is_supported_url(url: str) -> bool:
 
 
 def process_video_url(url: str, mode: str = "auto") -> dict:
-    """Extract audio from a public video URL and transcribe it.
+    """
+    Extract audio from a public video URL and transcribe it.
 
     language: "ur" (Urdu), "en" (English), or None (auto-detect).
     """
@@ -53,7 +55,9 @@ def process_video_url(url: str, mode: str = "auto") -> dict:
         raise ValueError("Unsupported or invalid video URL.")
 
     if not Path(FFMPEG_PATH).is_file():
-        raise RuntimeError("FFmpeg executable was not found. Check FFMPEG_PATH.")
+        raise RuntimeError(
+            "FFmpeg executable was not found. Check FFMPEG_PATH."
+        )
 
     options = {
         "format": "bestaudio/best",
@@ -62,6 +66,7 @@ def process_video_url(url: str, mode: str = "auto") -> dict:
         "retries": 1,
         "quiet": True,
         "no_warnings": True,
+        "verbose": True,
         "js_runtimes": {"node": {}},
     }
 
@@ -74,7 +79,12 @@ def process_video_url(url: str, mode: str = "auto") -> dict:
         with yt_dlp.YoutubeDL(options) as downloader:
             info = downloader.extract_info(url, download=False)
 
-        print("URL resolution:", round(time.perf_counter() - stage_started, 2), "seconds")
+        print(
+            "URL resolution:",
+            round(time.perf_counter() - stage_started, 2),
+            "seconds",
+            flush=True,
+        )
 
         if not info or not info.get("url"):
             raise ValueError("No accessible audio stream was found.")
@@ -87,10 +97,16 @@ def process_video_url(url: str, mode: str = "auto") -> dict:
         stream_url = info["url"]
 
         headers = info.get("http_headers", {})
-        header_string = "".join(f"{key}: {value}\r\n" for key, value in headers.items())
+        header_string = "".join(
+            f"{key}: {value}\r\n"
+            for key, value in headers.items()
+        )
 
         # Stage 2: Extract mono, 16 kHz audio to a temporary WAV.
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as audio_file:
+        with tempfile.NamedTemporaryFile(
+            suffix=".wav",
+            delete=False,
+        ) as audio_file:
             audio_path = audio_file.name
 
         command = [FFMPEG_PATH, "-nostdin", "-v", "error"]
@@ -100,12 +116,17 @@ def process_video_url(url: str, mode: str = "auto") -> dict:
 
         command.extend(
             [
-                "-i", stream_url,
+                "-i",
+                stream_url,
                 "-vn",
-                "-ac", "1",
-                "-ar", "16000",
-                "-t", str(MAX_VIDEO_DURATION),
-                "-c:a", "pcm_s16le",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-t",
+                str(MAX_VIDEO_DURATION),
+                "-c:a",
+                "pcm_s16le",
                 "-y",
                 audio_path,
             ]
@@ -121,23 +142,38 @@ def process_video_url(url: str, mode: str = "auto") -> dict:
             text=True,
         )
 
-        print("Audio extraction:", round(time.perf_counter() - stage_started, 2), "seconds")
+        print(
+            "Audio extraction:",
+            round(time.perf_counter() - stage_started, 2),
+            "seconds",
+            flush=True,
+        )
 
-        # Stage 3: Transcribe (Gemini first, local Whisper as fallback).
+        # Stage 3: Transcribe using Gemini.
         stage_started = time.perf_counter()
 
-        transcript = transcribe_with_gemini(audio_path, mode=mode)
+        transcript = transcribe_with_gemini(
+            audio_path,
+            mode=mode,
+        )
 
-        print("Transcription:", round(time.perf_counter() - stage_started, 2), "seconds")
+        print(
+            "Transcription:",
+            round(time.perf_counter() - stage_started, 2),
+            "seconds",
+            flush=True,
+        )
 
         return {
             "filename": Path(info.get("title") or "video").name,
             "transcript": transcript,
         }
 
-
     except yt_dlp.utils.DownloadError as exc:
-        print(f"yt-dlp download error: {exc!r}", flush=True)
+        print(
+            f"yt-dlp download error: {exc!r}",
+            flush=True,
+        )
 
         raise ValueError(
             "Could not access the video audio stream. "
@@ -145,9 +181,21 @@ def process_video_url(url: str, mode: str = "auto") -> dict:
         ) from exc
 
     except subprocess.CalledProcessError as exc:
-        raise ValueError("FFmpeg could not extract audio from this video.") from exc
+        print(
+            f"FFmpeg error: {exc.stderr}",
+            flush=True,
+        )
+
+        raise ValueError(
+            "FFmpeg could not extract audio from this video."
+        ) from exc
 
     except subprocess.TimeoutExpired as exc:
+        print(
+            f"Audio extraction timeout: {exc!r}",
+            flush=True,
+        )
+
         raise ValueError("Audio extraction timed out.") from exc
 
     finally:
