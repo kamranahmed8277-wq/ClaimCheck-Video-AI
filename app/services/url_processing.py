@@ -134,7 +134,10 @@ def process_video_url(url: str, mode: str = "auto") -> dict:
             "transcript": transcript,
         }
 
+
     except yt_dlp.utils.DownloadError as exc:
+        print(f"yt-dlp download error: {exc!r}", flush=True)
+
         raise ValueError(
             "Could not access the video audio stream. "
             "The video may be private or restricted."
