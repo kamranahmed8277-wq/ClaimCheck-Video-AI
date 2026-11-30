@@ -70,6 +70,32 @@ def process_video_url(url: str, mode: str = "auto") -> dict:
         "js_runtimes": {"node": {}},
     }
 
+    hostname = urlparse(url).hostname.lower().rstrip(".")
+
+    is_youtube = (
+        hostname == "youtube.com"
+        or hostname.endswith(".youtube.com")
+        or hostname == "youtu.be"
+    )
+
+    if is_youtube:
+        options["extractor_args"] = {
+            "youtube": {
+                "player_client": ["mweb", "tv", "web_safari"]
+            },
+            "youtubepot-bgutilscript": {
+                "script_path": [
+                    str(
+                        Path.home()
+                        / "bgutil-ytdlp-pot-provider"
+                        / "server"
+                        / "build"
+                        / "generate_once.js"
+                    )
+                ]
+            },
+        }
+
     audio_path = None
 
     try:
