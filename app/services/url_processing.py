@@ -62,6 +62,7 @@ def process_video_url(url: str, mode: str = "auto") -> dict:
         "retries": 1,
         "quiet": True,
         "no_warnings": True,
+        "js_runtimes": {"node": {}},
     }
 
     audio_path = None
