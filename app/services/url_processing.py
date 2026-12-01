@@ -1,5 +1,6 @@
 
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -67,7 +68,7 @@ def process_video_url(url: str, mode: str = "auto") -> dict:
         "quiet": True,
         "no_warnings": True,
         "verbose": True,
-        "js_runtimes": {"node": {}},
+        "js_runtimes": {"node": {"path": shutil.which("node") or "node"}},
     }
 
     hostname = urlparse(url).hostname.lower().rstrip(".")
@@ -227,3 +228,5 @@ def process_video_url(url: str, mode: str = "auto") -> dict:
     finally:
         if audio_path and os.path.exists(audio_path):
             os.remove(audio_path)
+
+
