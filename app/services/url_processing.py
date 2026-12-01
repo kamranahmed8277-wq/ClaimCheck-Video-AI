@@ -86,7 +86,7 @@ def process_video_url(url: str, mode: str = "auto") -> dict:
             "youtubepot-bgutilscript": {
                 "script_path": [
                     str(
-                        Path.home()
+                        Path(__file__).resolve().parents[2]
                         / "bgutil-ytdlp-pot-provider"
                         / "server"
                         / "build"
