@@ -553,6 +553,8 @@ def transcribe_with_gemini(
         raise ValueError(
             f"mode must be one of: {', '.join(sorted(VALID_MODES))}"
         )
+    if mode not in {"auto", "urdu", "english", "roman_urdu"}:
+        raise ValueError("Invalid transcription mode.")
 
     if not os.path.isfile(audio_path):
         raise FileNotFoundError(

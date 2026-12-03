@@ -1,16 +1,21 @@
 import logging
 import uuid
 import os
+import tempfile
 from sqlalchemy.exc import IntegrityError
 from datetime import datetime, timezone
 from typing import Literal
 from urllib.parse import urlsplit
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, HttpUrl
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from app.database import SessionLocal
+from app.services.claim_analysis import analyze_segments
+from app.services.claim_normalization import normalize_claim
+from app.services.evidence_stance import classify_evidence_passages
+from app.services.source_verification import verify_evidence
+from app.services.url_processing import process_video_url
 from app.models import (
     Video,
     Transcript,
@@ -19,19 +24,23 @@ from app.models import (
     ClaimSearchQuery,
     ClaimReview,
 )
-from app.services.claim_analysis import analyze_segments
-from app.services.claim_normalization import normalize_claim
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    UploadFile,
+    File,
+    Form,
+)
 from app.services.evidence_retrieval import (
     normalize_evidence_url,
     retrieve_evidence_for_claim,
 )
-from app.services.evidence_stance import classify_evidence_passages
-from app.services.source_verification import verify_evidence
-from app.services.url_processing import process_video_url
+from app.services.video_processing import (
+    extract_audio_and_transcribe_with_gemini,
+)
 
 logger = logging.getLogger(__name__)
-
-
 
 # ---------------------------------------------------------------------------
 # Database session
@@ -150,11 +159,11 @@ allow_origins = [
 ]
 
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allow_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+CORSMiddleware,
+allow_origins=allow_origins,
+allow_credentials=True,
+allow_methods=["*"],
+allow_headers=["*"],
 )
 
 @app.get("/")
@@ -173,48 +182,104 @@ def health():
         "project": "ClaimCheck Video AI",
     }
 
-
 # ---------------------------------------------------------------------------
 # Transcription
 # ---------------------------------------------------------------------------
 
 @app.post("/transcribe/url")
-async def transcribe_video_url(request: VideoURLRequest):
-    try:
-        result = await run_in_threadpool(
-            process_video_url,
-            str(request.url),
-            request.mode,
-        )
+async def transcribe_video_url(
+            url: HttpUrl = Form(...),
+            mode: Literal["auto", "urdu", "english", "roman_urdu"] = Form("auto"),
+            video_file: UploadFile | None = File(None),
+    ):
+        uploaded_video_path = None
 
-        return {
-            "status": "success",
-            "filename": result["filename"],
-            "media_type": "video",
-            "transcript": result["transcript"],
-        }
+        try:
+            if video_file is not None:
+                if not video_file.filename:
+                    raise ValueError("Uploaded video filename is missing.")
 
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc),
-        ) from exc
+                allowed_extensions = {
+                    ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"
+                }
 
-    except Exception as exc:
-        logger.exception("Video transcription failed")
+                extension = os.path.splitext(video_file.filename)[1].lower()
 
-        raise HTTPException(
-            status_code=500,
-            detail="Video transcription failed. Check the server logs.",
-        ) from exc
+                if extension not in allowed_extensions:
+                    raise ValueError(
+                        "Unsupported video format. "
+                        "Upload MP4, MOV, MKV, WEBM, AVI, or M4V."
+                    )
+
+                with tempfile.NamedTemporaryFile(
+                        suffix=extension,
+                        delete=False,
+                ) as temp_video:
+                    uploaded_video_path = temp_video.name
+
+                    while True:
+                        chunk = await video_file.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        temp_video.write(chunk)
+
+                if os.path.getsize(uploaded_video_path) == 0:
+                    raise ValueError("The uploaded video file is empty.")
+
+                transcript = await run_in_threadpool(
+                    extract_audio_and_transcribe_with_gemini,
+                    uploaded_video_path,
+                    mode,
+                )
+
+                filename = os.path.basename(video_file.filename)
+
+            else:
+                result = await run_in_threadpool(
+                    process_video_url,
+                    str(url),
+                    mode,
+                )
+
+                transcript = result["transcript"]
+                filename = result["filename"]
+
+            return {
+                "status": "success",
+                "filename": filename,
+                "media_type": "video",
+                "transcript": transcript,
+            }
+
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=str(exc),
+            ) from exc
+
+        except Exception as exc:
+            logger.exception("Video transcription failed")
+
+            raise HTTPException(
+                status_code=500,
+                detail="Video transcription failed. Check the server logs.",
+            ) from exc
+
+        finally:
+            if uploaded_video_path and os.path.exists(uploaded_video_path):
+                try:
+                    os.remove(uploaded_video_path)
+                except OSError:
+                    logger.exception("Could not remove temporary uploaded video.")
+
+            if video_file is not None:
+                await video_file.close()
 
 
 
 
 
-# ---------------------------------------------------------------------------
-# Video transcription + claim extraction only
-# ---------------------------------------------------------------------------
+
 
 
 
@@ -223,13 +288,31 @@ async def transcribe_video_url(request: VideoURLRequest):
 # ---------------------------------------------------------------------------
 
 
-
 @app.post("/analyze/video-to-claims")
 async def analyze_video_to_claims(
-    request: VideoURLRequest,
+    url: HttpUrl = Form(...),
+    mode: Literal["auto", "urdu", "english", "roman_urdu"] = Form("auto"),
+    speaker_name: str | None = Form(None),
+    speaker_profession: str | None = Form(None),
+    speaker_qualification: str | None = Form(None),
+    creator_type: str | None = Form(None),
+    creator_type_other: str | None = Form(None),
+    video_file: UploadFile | None = File(None),
     db: Session = Depends(get_db),
 ):
+    # Convert multipart form fields into the existing request model.
+    request = VideoURLRequest(
+        url=url,
+        mode=mode,
+        speaker_name=speaker_name,
+        speaker_profession=speaker_profession,
+        speaker_qualification=speaker_qualification,
+        creator_type=creator_type,
+        creator_type_other=creator_type_other,
+    )
+
     video = None
+    uploaded_video_path = None
     current_stage = "video_creation"
 
     try:
@@ -262,8 +345,6 @@ async def analyze_video_to_claims(
 
         video = Video(
             source_url=source_url,
-
-            # Optional speaker information
             speaker_name=(
                 request.speaker_name.strip()
                 if request.speaker_name and request.speaker_name.strip()
@@ -276,10 +357,10 @@ async def analyze_video_to_claims(
             ),
             speaker_qualification=(
                 request.speaker_qualification.strip()
-                if request.speaker_qualification and request.speaker_qualification.strip()
+                if request.speaker_qualification
+                and request.speaker_qualification.strip()
                 else None
             ),
-            # Creator type information
             creator_type=(
                 request.creator_type.strip()
                 if request.creator_type and request.creator_type.strip()
@@ -288,10 +369,9 @@ async def analyze_video_to_claims(
             creator_type_other=(
                 request.creator_type_other.strip()
                 if request.creator_type_other
-                   and request.creator_type_other.strip()
+                and request.creator_type_other.strip()
                 else None
             ),
-
             processing_status="processing",
         )
 
@@ -303,7 +383,6 @@ async def analyze_video_to_claims(
         except IntegrityError:
             db.rollback()
 
-            # Another request may have submitted the same URL
             existing_video = (
                 db.query(Video)
                 .filter(Video.source_url == source_url)
@@ -326,16 +405,109 @@ async def analyze_video_to_claims(
         db.refresh(video)
 
         # --------------------------------------------------
-        # STAGE 1: Download video and generate transcript
+        # STAGE 1: Generate transcript
         # --------------------------------------------------
 
         current_stage = "transcription"
 
-        result = await run_in_threadpool(
-            process_video_url,
-            source_url,
-            request.mode,
-        )
+        if video_file is not None:
+
+            # --------------------------------------------------
+            # OPTION A: Use the uploaded video file
+            # --------------------------------------------------
+
+            if not video_file.filename:
+                raise ValueError(
+                    "Uploaded video filename is missing."
+                )
+
+            allowed_extensions = {
+                ".mp4",
+                ".mov",
+                ".mkv",
+                ".webm",
+                ".avi",
+                ".m4v",
+            }
+
+            file_extension = os.path.splitext(
+                video_file.filename
+            )[1].lower()
+
+            if file_extension not in allowed_extensions:
+                raise ValueError(
+                    "Unsupported video format. "
+                    "Allowed formats: MP4, MOV, MKV, WEBM, AVI and M4V."
+                )
+
+            # Save the uploaded file to a temporary location.
+            # Read in chunks to avoid loading the entire video into RAM.
+
+            with tempfile.NamedTemporaryFile(
+                suffix=file_extension,
+                delete=False,
+            ) as temp_video:
+
+                uploaded_video_path = temp_video.name
+
+                while True:
+                    chunk = await video_file.read(1024 * 1024)
+
+                    if not chunk:
+                        break
+
+                    temp_video.write(chunk)
+
+            if not os.path.exists(uploaded_video_path):
+                raise ValueError(
+                    "Could not save the uploaded video."
+                )
+
+            if os.path.getsize(uploaded_video_path) == 0:
+                raise ValueError(
+                    "The uploaded video file is empty."
+                )
+
+            logger.info(
+                "Processing uploaded video file: %s",
+                video_file.filename,
+            )
+
+            # Extract audio and transcribe using Gemini.
+            # This path does not download the video from its URL.
+
+            transcript = await run_in_threadpool(
+                extract_audio_and_transcribe_with_gemini,
+                uploaded_video_path,
+                request.mode,
+            )
+
+            result = {
+                "filename": os.path.basename(video_file.filename),
+                "video_title": os.path.basename(video_file.filename),
+                "transcript": transcript,
+            }
+
+        else:
+
+            # --------------------------------------------------
+            # OPTION B: Existing URL-based processing
+            # --------------------------------------------------
+
+            logger.info(
+                "Processing video from URL: %s",
+                source_url,
+            )
+
+            result = await run_in_threadpool(
+                process_video_url,
+                source_url,
+                request.mode,
+            )
+
+        # --------------------------------------------------
+        # Validate transcription result
+        # --------------------------------------------------
 
         if not isinstance(result, dict):
             raise ValueError(
@@ -674,7 +846,6 @@ async def analyze_video_to_claims(
         db.rollback()
 
         if video is not None:
-
             try:
                 video = db.get(Video, video.id)
 
@@ -705,7 +876,6 @@ async def analyze_video_to_claims(
         db.rollback()
 
         if video is not None:
-
             try:
                 video = db.get(Video, video.id)
 
@@ -729,12 +899,23 @@ async def analyze_video_to_claims(
             ),
         ) from exc
 
+    finally:
+        # Remove the temporary uploaded video after processing.
+        if (
+            uploaded_video_path
+            and os.path.exists(uploaded_video_path)
+        ):
+            try:
+                os.remove(uploaded_video_path)
 
+            except OSError:
+                logger.exception(
+                    "Could not remove temporary uploaded video."
+                )
 
-# --------------------------------------------------
-# STAGE 11: Submit human claim reviews
-# --------------------------------------------------
-
+        # Close the incoming upload.
+        if video_file is not None:
+            await video_file.close()
 
 
 # --------------------------------------------------
