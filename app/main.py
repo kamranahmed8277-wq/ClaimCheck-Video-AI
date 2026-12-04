@@ -482,9 +482,12 @@ async def analyze_video_to_claims(
                 request.mode,
             )
 
+            uploaded_filename = os.path.basename(video_file.filename)
+            video_title = os.path.splitext(uploaded_filename)[0]
+
             result = {
-                "filename": os.path.basename(video_file.filename),
-                "video_title": os.path.basename(video_file.filename),
+                "filename": uploaded_filename,
+                "video_title": video_title,
                 "transcript": transcript,
             }
 
